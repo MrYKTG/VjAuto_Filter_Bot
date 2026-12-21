@@ -89,14 +89,40 @@ def _ensure_indexes():
             # exactly as typed. Building this on a big catalogue takes a few minutes the
             # first time; searches use the timed regex path until it is ready.
             fields = [('file_name', TEXT)] + ([('caption', TEXT)] if USE_CAPTION_FILTER else [])
-            try:
+
+            def create_text_index():
                 collection.create_index(
                     fields, name='file_search_text', default_language='none',
                     weights={'file_name': 10, 'caption': 1}, background=True)
-                _text_ready.add(_collection_key(collection))
-                logger.info("Search text index ready on %s.", collection.full_name)
+
+            try:
+                create_text_index()
             except Exception as e:
-                logger.warning("Search text index on %s skipped: %s", collection.full_name, e)
+                # MongoDB allows only one text index per collection. A catalogue indexed
+                # by an older bot may already carry one (e.g. 'file_name_text', English
+                # stemming/stop words, no caption): replace that index — never the data —
+                # with the one search needs, then build it.
+                replaced = False
+                if getattr(e, 'code', None) == 85:  # IndexOptionsConflict
+                    try:
+                        for name, spec in collection.index_information().items():
+                            if any(kind == 'text' for _, kind in spec.get('key', [])):
+                                collection.drop_index(name)
+                                logger.info("Replacing old text index %s on %s.",
+                                            name, collection.full_name)
+                                create_text_index()
+                                replaced = True
+                                break
+                    except Exception as e2:
+                        logger.warning("Search text index on %s skipped: %s",
+                                       collection.full_name, e2)
+                if not replaced:
+                    if getattr(e, 'code', None) != 85:
+                        logger.warning("Search text index on %s skipped: %s",
+                                       collection.full_name, e)
+                    continue
+            _text_ready.add(_collection_key(collection))
+            logger.info("Search text index ready on %s.", collection.full_name)
 
 
 def _start_indexing():
