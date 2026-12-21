@@ -11,8 +11,8 @@ import time
 from struct import pack
 
 from pyrogram.file_id import FileId
-from pymongo import ASCENDING
-from pymongo.errors import DuplicateKeyError
+from pymongo import ASCENDING, TEXT
+from pymongo.errors import DuplicateKeyError, ExecutionTimeout
 
 from database._mongo import sync_client, run, TTLCache
 from info import FILE_DB_URIS, DATABASE_NAME, COLLECTION_NAME, USE_CAPTION_FILTER, DB_LIMIT_MB, FILE_PREFIX
@@ -62,6 +62,11 @@ def invalidate_cache():
 
 _index_lock = threading.Lock()
 _index_job = None
+_text_ready = set()  # collections whose text index is built, so $text search may use them
+
+
+def _collection_key(collection):
+    return (collection.full_name, id(collection.database.client))
 
 
 def _ensure_indexes():
@@ -78,6 +83,20 @@ def _ensure_indexes():
                         collection.create_index([(field, ASCENDING)], background=True)
                     except Exception as e2:
                         logger.info("Index on %s skipped: %s", field, e2)
+            # Text index for search: the old unanchored regex could not use the file_name
+            # index, so every search scanned the whole collection. default_language='none'
+            # keeps every word (no stemming, no stop words), so titles and years match
+            # exactly as typed. Building this on a big catalogue takes a few minutes the
+            # first time; searches use the timed regex path until it is ready.
+            fields = [('file_name', TEXT)] + ([('caption', TEXT)] if USE_CAPTION_FILTER else [])
+            try:
+                collection.create_index(
+                    fields, name='file_search_text', default_language='none',
+                    weights={'file_name': 10, 'caption': 1}, background=True)
+                _text_ready.add(_collection_key(collection))
+                logger.info("Search text index ready on %s.", collection.full_name)
+            except Exception as e:
+                logger.warning("Search text index on %s skipped: %s", collection.full_name, e)
 
 
 def _start_indexing():
@@ -202,15 +221,33 @@ def search_criteria(regex):
     return criteria
 
 
-def _find(collection, criteria, skip, limit):
-    return list(collection.find(criteria, LIST_FIELDS).sort('$natural', -1).skip(skip).limit(limit))
+def text_criteria(query):
+    """Indexed $text criteria: every typed word must appear in the file name (any order).
+
+    Words are split the same way the text index splits file names, so 'Spider-Man 2021'
+    and 'spider man 2021' search identically. Returns None when the query has no word
+    the index could match (only punctuation), so the caller falls back to the regex.
+    """
+    words = re.findall(r'[^\W_]+', query.lower(), flags=re.UNICODE)
+    if not words:
+        return None
+    return {'$text': {'$search': ' '.join(f'"{word}"' for word in words)}}
 
 
-async def _count(collection, criteria, regex):
-    key = (collection.full_name, id(collection.database.client), regex.pattern)
+def _find(collection, criteria, skip, limit, max_time_ms=None):
+    cursor = collection.find(criteria, LIST_FIELDS).sort('$natural', -1).skip(skip).limit(limit)
+    if max_time_ms:
+        cursor = cursor.max_time_ms(max_time_ms)
+    return list(cursor)
+
+
+async def _count(collection, criteria, label, max_time_ms=None):
+    key = (collection.full_name, id(collection.database.client), label)
     total = _counts.fetch(key)
     if total is None:
-        total = _counts.store(key, await run(collection.count_documents, criteria))
+        kwargs = {'maxTimeMS': max_time_ms} if max_time_ms else {}
+        total = _counts.store(
+            key, await run(lambda: collection.count_documents(criteria, **kwargs)))
     return total
 
 
@@ -228,6 +265,27 @@ def _plan(counts, offset, limit):
     return plan
 
 
+async def _search_all(criteria, label, offset, max_results, max_time_ms=None):
+    """One page plus the total, across every file database."""
+    if len(FILE_COLLECTIONS) == 1:
+        # the page and the total are fetched at the same time
+        return await asyncio.gather(
+            run(_find, FILE_COLLECTIONS[0], criteria, offset, max_results, max_time_ms),
+            _count(FILE_COLLECTIONS[0], criteria, label, max_time_ms))
+    if offset == 0:
+        # first page: every database answers at once (the page is filled from the first ones that have results)
+        *counts, = await asyncio.gather(
+            *(_count(c, criteria, label, max_time_ms) for c in FILE_COLLECTIONS),
+            *(run(_find, c, criteria, 0, max_results, max_time_ms) for c in FILE_COLLECTIONS))
+        n = len(FILE_COLLECTIONS)
+        return [f for part in counts[n:] for f in part][:max_results], sum(counts[:n])
+    counts = await asyncio.gather(
+        *(_count(c, criteria, label, max_time_ms) for c in FILE_COLLECTIONS))
+    parts = await asyncio.gather(*(run(_find, FILE_COLLECTIONS[i], criteria, skip, take, max_time_ms)
+                                   for i, skip, take in _plan(counts, offset, max_results)))
+    return [f for part in parts for f in part], sum(counts)
+
+
 async def get_search_results(chat_id, query, file_type=None, max_results=10, offset=0, filter=False):
     """For given query return (results, next_offset, total_results)"""
     _start_indexing()
@@ -238,25 +296,25 @@ async def get_search_results(chat_id, query, file_type=None, max_results=10, off
         files, next_offset, total_results = cached
         return list(files), next_offset, total_results
 
-    criteria = search_criteria(regex)
-    if len(FILE_COLLECTIONS) == 1:
-        # the page and the total are fetched at the same time
-        files, total_results = await asyncio.gather(
-            run(_find, FILE_COLLECTIONS[0], criteria, offset, max_results),
-            _count(FILE_COLLECTIONS[0], criteria, regex))
-    elif offset == 0:
-        # first page: every database answers at once (the page is filled from the first ones that have results)
-        *counts, = await asyncio.gather(*(_count(c, criteria, regex) for c in FILE_COLLECTIONS),
-                                        *(run(_find, c, criteria, 0, max_results) for c in FILE_COLLECTIONS))
-        n = len(FILE_COLLECTIONS)
-        total_results = sum(counts[:n])
-        files = [f for part in counts[n:] for f in part][:max_results]
-    else:
-        counts = await asyncio.gather(*(_count(c, criteria, regex) for c in FILE_COLLECTIONS))
-        total_results = sum(counts)
-        parts = await asyncio.gather(*(run(_find, FILE_COLLECTIONS[i], criteria, skip, take)
-                                       for i, skip, take in _plan(counts, offset, max_results)))
-        files = [f for part in parts for f in part]
+    # Fast path: indexed $text search once every text index is built. The regex is kept
+    # as a timed fallback for partial-word matches the text index cannot see (and for
+    # the first minutes after deploy, while the text index is still building); its time
+    # limit means a search can be slow, but never stuck on 'Searching...' for minutes.
+    criteria = text_criteria(query.strip())
+    if criteria is not None and all(_collection_key(c) in _text_ready for c in FILE_COLLECTIONS):
+        files, total_results = await _search_all(
+            criteria, criteria['$text']['$search'], offset, max_results)
+        if total_results or offset:
+            next_offset = "" if (offset + max_results) >= total_results else (offset + max_results)
+            _pages.store(key, (files, next_offset, total_results))
+            return list(files), next_offset, total_results
+
+    try:
+        files, total_results = await _search_all(
+            search_criteria(regex), regex.pattern, offset, max_results, max_time_ms=8000)
+    except ExecutionTimeout:
+        logger.warning("Search %r timed out; returning no results.", query)
+        files, total_results = [], 0
 
     next_offset = "" if (offset + max_results) >= total_results else (offset + max_results)
     _pages.store(key, (files, next_offset, total_results))
@@ -307,6 +365,7 @@ def drop_all_files():
 def _index_reset():
     global _index_job
     _index_job = None  # dropped collections lose their indexes, build them again on next use
+    _text_ready.clear()
 
 
 async def file_db_stats():
